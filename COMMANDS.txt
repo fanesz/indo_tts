@@ -1,0 +1,96 @@
+================================================================================
+PANDUAN COMMAND SETUP & PEMAKAIAN - INDONESIAN STT (OPENVINO WHISPER TURBO INT8)
+================================================================================
+
+--------------------------------------------------------------------------------
+1. PRASYARAT DI DEVICE BARU (WINDOWS)
+--------------------------------------------------------------------------------
+Pastikan Python 3.12 (64-bit) sudah terpasang (OpenVINO WAJIB Python 64-bit).
+
+# Cek versi Python yang terpasang:
+py --list
+
+# Jika belum ada Python 3.12 (64-bit), install lewat winget:
+winget install --id Python.Python.3.12 -e --architecture x64 --accept-package-agreements --accept-source-agreements
+
+# (Opsional) Install FFmpeg jika ingin transkrip file .m4a / .opus (Voice Note WA):
+winget install Gyan.FFmpeg
+
+
+--------------------------------------------------------------------------------
+2. SETUP PROJECT DI DEVICE BARU
+--------------------------------------------------------------------------------
+# 1. Clone repository & masuk ke folder project:
+git clone <URL_REPO_KAMU>
+cd indo_tts
+
+# 2. Buat virtual environment pakai Python 3.12 (64-bit):
+py -3.12 -m venv .venv
+# (Jika py -3.12 tidak ketemu, pakai path langsung):
+# C:\Users\<USERNAME>\AppData\Local\Programs\Python\Python312\python.exe -m venv .venv
+
+# 3. Aktifkan virtual environment (PowerShell):
+.\.venv\Scripts\Activate.ps1
+# (Jika muncul error ExecutionPolicy di PowerShell, jalankan dulu sekali):
+# Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+
+# 4. Install semua library (OpenVINO, OpenVINO GenAI, librosa, sounddevice, dll):
+pip install -r requirements.txt
+
+# 5. Download model OpenVINO Whisper Large-v3-Turbo INT8 (~850 MB - 1 GB):
+python download_model.py
+
+# (Opsional) Jika ingin download ulang / timpa model yang sudah ada:
+python download_model.py --force
+
+
+--------------------------------------------------------------------------------
+3. CEK HARDWARE (PASTIKAN INTEL IRIS XE / GPU TERDETEKSI)
+--------------------------------------------------------------------------------
+.\.venv\Scripts\python.exe -c "import openvino as ov; core = ov.Core(); devs = core.available_devices; print('Devices:', devs); [print(d, '->', core.get_property(d, 'FULL_DEVICE_NAME')) for d in devs]"
+
+# Output normal di laptop Intel Iris Xe:
+# Devices: ['CPU', 'GPU']
+# CPU -> 12th Gen Intel(R) Core(TM) i7-1255U
+# GPU -> Intel(R) Iris(R) Xe Graphics (iGPU)
+#
+# Catatan: Jika 'GPU' tidak muncul, update Intel Graphics Driver via
+# Intel Driver & Support Assistant.
+
+
+--------------------------------------------------------------------------------
+4. CARA MENJALANKAN STT
+--------------------------------------------------------------------------------
+# Mode Mikrofon (Push-to-Talk: Enter untuk mulai rekam, Enter untuk berhenti):
+.\.venv\Scripts\python.exe stt.py --mic
+
+# Mode File Audio (.wav, .flac, .ogg, .mp3, dll):
+.\.venv\Scripts\python.exe stt.py --file path\ke\audio.wav
+
+# Paksa jalan di Intel Iris Xe (GPU):
+.\.venv\Scripts\python.exe stt.py --mic --device GPU
+
+# Paksa jalan di CPU (untuk perbandingan atau device tanpa Intel GPU):
+.\.venv\Scripts\python.exe stt.py --mic --device CPU
+
+# Pakai custom prompt (misal istilah gaming / teknis / bahasa daerah):
+.\.venv\Scripts\python.exe stt.py --mic --prompt "Obrolan santai bahasa Indonesia tentang coding dan AI."
+
+# Matikan prompt bahasa gaul default (lebih condong ke baku/EYD):
+.\.venv\Scripts\python.exe stt.py --file audio.wav --no-slang-prompt
+
+# Matikan silence trimming (jika suara sangat pelan):
+.\.venv\Scripts\python.exe stt.py --file audio.wav --no-trim
+
+
+--------------------------------------------------------------------------------
+5. PEMELIHARAAN & TROUBLESHOOTING
+--------------------------------------------------------------------------------
+# Hapus cache GPU OpenVINO (lakukan jika ganti device / update driver Intel GPU):
+Remove-Item -Recurse -Force .ov_cache
+
+# Update library OpenVINO ke versi terbaru:
+.\.venv\Scripts\pip.exe install -U openvino openvino-tokenizers openvino-genai
+
+# Cek status Git sebelum commit (pastikan .venv, models, .ov_cache TIDAK masuk):
+git status

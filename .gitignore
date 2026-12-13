@@ -1,0 +1,44 @@
+# Virtual Environment
+.venv/
+venv/
+env/
+
+# Downloaded AI Models (~850 MB - 1 GB+)
+models/
+*.bin
+*.onnx
+*.gguf
+*.safetensors
+*.pt
+*.pth
+
+# OpenVINO Compiled GPU Cache
+.ov_cache/
+ov_cache/
+
+# Python Cache & Build Artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Logs & Temp Files
+*.log
+*.tmp
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# (Opsional) Uncomment baris di bawah jika tidak ingin file audio ikut ter-commit
+# *.wav
+# *.mp3
+# *.m4a
+# *.ogg
+# *.opus
+# *.flac
