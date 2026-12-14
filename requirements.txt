@@ -1,8 +1,12 @@
 openvino>=2025.0.0
 openvino-tokenizers>=2025.0.0
 openvino-genai>=2025.0.0
+faster-whisper>=1.1.0
+ctranslate2>=4.5.0
+onnxruntime>=1.19.0
 huggingface_hub>=0.25.0
 numpy>=1.26.0
 soundfile>=0.12.1
 sounddevice>=0.4.7
 librosa>=0.10.2
+colorama>=0.4.6

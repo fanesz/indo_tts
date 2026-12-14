@@ -12,9 +12,10 @@ models/
 *.pt
 *.pth
 
-# OpenVINO Compiled GPU Cache
+# OpenVINO Compiled GPU Cache & Hardware Benchmark Profile
 .ov_cache/
 ov_cache/
+.stt_profile.json
 
 # Python Cache & Build Artifacts
 __pycache__/

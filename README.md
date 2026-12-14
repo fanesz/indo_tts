@@ -1,49 +1,75 @@
-# Indonesian STT (Bahasa Gaul Ready) — OpenVINO Whisper Large-v3-Turbo (INT8)
+# Indonesian STT (Bahasa Gaul Ready) — Cross-Device Auto-Optimized + Live Streaming
 
-Project Speech-to-Text (STT) lokal untuk **Bahasa Indonesia** (termasuk bahasa gaul, kasual, dan *code-switching* Indo–Inggris) yang dioptimalkan untuk laptop **Intel Core i7-1255U + Intel Iris Xe**.
+Project Speech-to-Text (STT) lokal untuk **Bahasa Indonesia** (termasuk bahasa gaul, kasual, dan *code-switching* Indo–Inggris) yang otomatis menyesuaikan runtime terbaik di setiap perangkat:
+- **PC/Laptop NVIDIA GPU (mis. RTX 3060):** Otomatis memilih **`faster-whisper` (CTranslate2 CUDA `float16`/`int8_float16`)** untuk memanfaatkan Tensor Cores.
+- **Laptop Intel Iris Xe / Arc iGPU (mis. Core i7-1255U):** Otomatis memilih **OpenVINO GenAI `GPU` (INT8)**.
+- **CPU Fallback:** Otomatis memilih backend INT8 tercepat sesuai hasil auto-benchmark lokal.
 
-## Keunggulan Setup Ini
-- **Model:** `OpenVINO/whisper-large-v3-turbo-int8-ov` (~850 MB, kuantisasi INT8)
-- **Akselerasi:** Otomatis memanfaatkan **Intel Iris Xe (`GPU`)** via OpenVINO GenAI (fallback ke `CPU` jika driver GPU belum mendukung).
+## Fitur Utama
+- **Auto-Detect & Auto-Benchmark:** Pada pemakaian pertama (atau via `--benchmark`), sistem mendeteksi hardware, menyaring kombinasi non-optimal (misalnya menolak OpenVINO `GPU` di kartu NVIDIA), menguji kandidat backend tersedia, lalu menyimpan pemenang dan tuning live-streaming ke `.stt_profile.json`.
+- **Live Real-Time Streaming (`--live`):** Memakai **Silero VAD v6 ONNX** (frame 32 ms + *pre-roll* 300 ms), pemrosesan audio *producer-consumer*, transkripsi parsial berkala dengan **LocalAgreement** agar teks muncul kata-per-kata secara stabil tanpa berkedip.
 - **Bahasa Gaul Ready:** Dilengkapi `initial_prompt` khusus gaya obrolan santai Indonesia agar kata seperti *gue, lu, gak, banget, sih, deh, dong* tidak dipaksa berubah ke EYD kaku.
 
 ## Cara Setup
+
+### 1. Buat & Aktifkan Virtual Environment (Python 3.12 64-bit)
 ```powershell
-# 1. Buat & aktifkan virtual environment
-py -m venv .venv
+py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
+```
 
-# 2. Install dependencies
-pip install -r requirements.txt
+### 2. Install Dependencies
+- **Untuk Laptop Intel (Iris Xe / CPU tanpa NVIDIA GPU):**
+  ```powershell
+  pip install -r requirements.txt
+  ```
+- **Untuk PC/Laptop dengan NVIDIA GPU (RTX/GTX):**
+  ```powershell
+  pip install -r requirements.txt -r requirements-cuda.txt
+  ```
 
-# 3. Download model (~850 MB - 1 GB)
+### 3. Download Model Otomatis
+```powershell
+# Otomatis download model terbaik sesuai hardware perangkat ini:
 python download_model.py
+
+# Opsional: download kedua model (faster-whisper & OpenVINO) sekaligus:
+python download_model.py --backend all
+```
+
+### 4. Auto-Benchmark & Cek Hardware
+```powershell
+python stt.py --benchmark --show-hardware
 ```
 
 ## Cara Pakai
 
-### Mode Mikrofon (Push-to-Talk)
+### Mode Live Real-Time Streaming (Rekomendasi)
 ```powershell
-python stt.py --mic
+python stt.py --live
 ```
-Tekan `Enter` untuk mulai bicara, tekan `Enter` lagi untuk berhenti dan langsung melihat hasil transkripnya.
+Mulai bicara saja — Silero VAD otomatis mendeteksi suara Anda, menampilkan kata-kata sementara secara *live* di terminal, lalu mengunci hasil akhir tiap kalimat begitu Anda jeda sejenak.
 
 ### Mode File Audio (`.wav`, `.mp3`, `.m4a`, `.ogg`, `.flac`)
 ```powershell
 python stt.py --file path\ke\audio.wav
 ```
 
-### Opsi Tambahan
+### Mode Mikrofon Push-to-Talk
 ```powershell
-# Paksa jalan di CPU (jika ingin bandingkan dengan Iris Xe GPU)
-python stt.py --mic --device CPU
-
-# Paksa jalan di Intel Iris Xe GPU
-python stt.py --mic --device GPU
-
-# Pakai custom prompt sendiri
-python stt.py --file audio.wav --prompt "Obrolan gaming valorant bahasa Indonesia..."
+python stt.py --mic
 ```
 
-## Catatan Driver Intel Iris Xe
-Jika `device="GPU"` tidak terdeteksi oleh OpenVINO, pastikan **Intel Graphics Driver** di Windows sudah versi terbaru (bisa update lewat **Intel Driver & Support Assistant**).
+### Opsi Tambahan
+```powershell
+# Lihat daftar mikrofon
+python stt.py --list-mics
+
+# Pilih mikrofon spesifik dan atur sensitivitas jeda (ms)
+python stt.py --live --mic-device 1 --silence-ms 550
+
+# Paksa backend/device tertentu secara manual
+python stt.py --live --backend faster-whisper --device CUDA
+python stt.py --live --backend openvino --device GPU
+python stt.py --live --device CPU
+```
