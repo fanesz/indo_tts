@@ -1,11 +1,11 @@
 """
-Hardware Auto-Detector & Auto-Optimizer untuk Indonesian STT.
+Hardware Auto-Detector & Auto-Optimizer untuk `indo-stt`.
 
 Mendeteksi hardware perangkat saat ini (NVIDIA CUDA GPU, Intel Iris Xe / Arc GPU,
 dan CPU), menyaring kombinasi runtime yang tidak optimal (mis. OpenVINO GPU di
 kartu NVIDIA via OpenCL), menjalankan benchmark otomatis saat pertama kali (atau
 saat --benchmark), memilih backend + konfigurasi streaming tercepat, dan
-menyimpan hasilnya per hardware fingerprint ke `.stt_profile.json`.
+menyimpan hasilnya per hardware fingerprint ke global cache (`profile.json`).
 """
 
 from __future__ import annotations
@@ -26,9 +26,8 @@ from typing import Optional
 
 import numpy as np
 
-DEFAULT_PROFILE_PATH = Path(__file__).parent / ".stt_profile.json"
+from indo_stt.paths import DEFAULT_PROFILE_PATH
 
-# Simpan handle os.add_dll_directory agar tidak terkena garbage collection.
 _DLL_DIR_HANDLES: list[object] = []
 _REGISTERED_DLL_PATHS: set[str] = set()
 
@@ -98,9 +97,9 @@ class HardwareInfo:
 
 @dataclass
 class BackendCandidate:
-    backend: str       # "faster-whisper" | "openvino"
-    device: str        # "cuda" | "GPU" | "cpu" | "CPU"
-    compute_type: str  # "float16" | "int8_float16" | "int8" | "INT8"
+    backend: str
+    device: str
+    compute_type: str
     label: str
     priority: int
 
@@ -133,7 +132,7 @@ class SelectedProfile:
     candidate: BackendCandidate
     tuning: StreamingTuning
     benchmarks: list[BenchmarkEntry] = field(default_factory=list)
-    source: str = "heuristic"  # "cache" | "benchmark" | "heuristic" | "manual"
+    source: str = "heuristic"
 
 
 def _detect_nvidia_gpus() -> list[dict]:
@@ -208,7 +207,7 @@ def detect_hardware() -> HardwareInfo:
             if nvidia_gpus:
                 cuda_hint = (
                     f"GPU NVIDIA terdeteksi tetapi CUDA runtime gagal dimuat ({exc}). "
-                    "Jalankan: pip install -r requirements-cuda.txt"
+                    "Install dengan ekstra [cuda], mis: uv tool install \".[cuda]\""
                 )
 
         if cuda_count > 0:
@@ -221,19 +220,18 @@ def detect_hardware() -> HardwareInfo:
                 if nvidia_gpus:
                     cuda_hint = (
                         f"CUDA device ditemukan tetapi compute types gagal dicek ({exc}). "
-                        "Jalankan: pip install -r requirements-cuda.txt"
+                        "Install dengan ekstra [cuda], mis: uv tool install \".[cuda]\""
                     )
         elif nvidia_gpus and cuda_hint is None:
             cuda_hint = (
                 "GPU NVIDIA terdeteksi tetapi CUDA library belum lengkap. "
-                "Jalankan: pip install -r requirements-cuda.txt"
+                "Install dengan ekstra [cuda], mis: uv tool install \".[cuda]\""
             )
     except ImportError:
         fw_available = False
         if nvidia_gpus:
             cuda_hint = (
-                "GPU NVIDIA terdeteksi tetapi faster-whisper/ctranslate2 belum terpasang. "
-                "Jalankan: pip install -r requirements.txt -r requirements-cuda.txt"
+                "GPU NVIDIA terdeteksi tetapi faster-whisper/ctranslate2 belum terpasang."
             )
 
     ov_available = False
@@ -392,7 +390,7 @@ def derive_streaming_tuning(rtf: Optional[float]) -> StreamingTuning:
 def load_cached_profile(
     fingerprint: str, profile_path: Path = DEFAULT_PROFILE_PATH
 ) -> Optional[SelectedProfile]:
-    """Muat profil optimal dari `.stt_profile.json` jika fingerprint hardware cocok."""
+    """Muat profil optimal dari global `profile.json` jika fingerprint hardware cocok."""
     if not profile_path.exists():
         return None
     try:
@@ -416,7 +414,8 @@ def load_cached_profile(
 def save_cached_profile(
     profile: SelectedProfile, profile_path: Path = DEFAULT_PROFILE_PATH
 ) -> None:
-    """Simpan profil optimal ke `.stt_profile.json`."""
+    """Simpan profil optimal ke global `profile.json`."""
+    profile_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "fingerprint": profile.fingerprint,
         "candidate": asdict(profile.candidate),
@@ -428,10 +427,7 @@ def save_cached_profile(
 
 
 def generate_calibration_audio() -> tuple[np.ndarray, int]:
-    """
-    Buat klip audio kalibrasi (~2.5-3.0 detik, 16kHz mono float32).
-    Menggunakan Windows SAPI TTS bila tersedia, dengan fallback sinyal sintetis.
-    """
+    """Buat klip audio kalibrasi (~2.5-3.0 detik, 16kHz mono float32)."""
     sr = 16000
     if platform.system() == "Windows":
         tmp_path: Optional[Path] = None
@@ -489,7 +485,6 @@ def _build_manual_candidate(
     device_override: str,
     compute_type_override: str,
 ) -> BackendCandidate:
-    """Bangun kandidat sesuai flag manual user dengan validasi ketersediaan."""
     b = backend_override.lower()
     d = device_override
     ct = compute_type_override
@@ -528,15 +523,21 @@ def _build_manual_candidate(
 
     if b == "faster-whisper":
         if not hw.fw_available:
-            print("[WARN] faster-whisper tidak terpasang; fallback ke openvino CPU.")
+            print("[WARN] faster-whisper tidak terpasang; fallback ke openvino CPU.", file=sys.stderr)
             return BackendCandidate("openvino", "CPU", "INT8", "openvino (CPU INT8)", 1)
         dev_norm = "cuda" if d.upper() in ("AUTO", "CUDA", "GPU") and hw.cuda_available else "cpu"
         if d.upper() == "CUDA" and not hw.cuda_available:
-            print("[WARN] CUDA tidak tersedia; fallback faster-whisper ke CPU int8.")
+            print("[WARN] CUDA tidak tersedia; fallback faster-whisper ke CPU int8.", file=sys.stderr)
             dev_norm = "cpu"
         if ct == "auto":
-            ct_norm = "float16" if dev_norm == "cuda" and "float16" in hw.cuda_compute_types else (
-                "int8_float16" if dev_norm == "cuda" and "int8_float16" in hw.cuda_compute_types else "int8"
+            ct_norm = (
+                "float16"
+                if dev_norm == "cuda" and "float16" in hw.cuda_compute_types
+                else (
+                    "int8_float16"
+                    if dev_norm == "cuda" and "int8_float16" in hw.cuda_compute_types
+                    else "int8"
+                )
             )
         else:
             ct_norm = ct
@@ -548,12 +549,12 @@ def _build_manual_candidate(
             priority=1,
         )
 
-    # OpenVINO manual
     dev_ov = d.upper() if d.upper() in ("GPU", "CPU") else ("GPU" if hw.intel_ov_gpus else "CPU")
     if dev_ov == "GPU" and not hw.intel_ov_gpus and hw.skipped_ov_gpus:
         print(
             "[WARN] OpenVINO GPU pada kartu non-Intel umumnya lebih lambat dari CPU/CUDA, "
-            "tetapi tetap dijalankan sesuai permintaan manual."
+            "tetapi tetap dijalankan sesuai permintaan manual.",
+            file=sys.stderr,
         )
     ct_ov = "INT8" if ct == "auto" else ct
     return BackendCandidate(
@@ -573,14 +574,10 @@ def select_optimal_profile(
     model_dir: Optional[str | Path] = None,
     initial_prompt: Optional[str] = None,
     profile_path: Path = DEFAULT_PROFILE_PATH,
+    quiet: bool = False,
 ) -> tuple[HardwareInfo, SelectedProfile]:
-    """
-    Pilih profil backend optimal untuk perangkat saat ini.
-    - Jika mode `auto` dan cache cocok -> langsung load dari `.stt_profile.json`.
-    - Jika belum ada cache atau `--benchmark` -> benchmark kandidat yang tersedia
-      (dan auto-download model untuk kandidat #1 jika belum ada), lalu simpan profil terbaik.
-    """
-    from backends import create_backend, is_model_downloaded
+    """Pilih profil backend optimal untuk perangkat saat ini."""
+    from indo_stt.backends import create_backend, is_model_downloaded
 
     hw = detect_hardware()
 
@@ -622,7 +619,6 @@ def select_optimal_profile(
             "Tidak ada runtime STT yang tersedia (faster-whisper maupun openvino gagal dimuat)."
         )
 
-    # Pastikan minimal model kandidat #1 tersedia; kandidat lain diikutkan jika modelnya sudah ada.
     top_cand = ranked[0]
     runnable: list[BackendCandidate] = []
     for cand in ranked:
@@ -630,7 +626,8 @@ def select_optimal_profile(
         if cand.key == top_cand.key or is_model_downloaded(cand.backend, custom_dir):
             runnable.append(cand)
 
-    print(f"\n[OPT] Menjalankan auto-benchmark pada {len(runnable)} konfigurasi...")
+    log_stream = sys.stderr if quiet else sys.stdout
+    print(f"\n[OPT] Menjalankan auto-benchmark pada {len(runnable)} konfigurasi...", file=log_stream)
     calib_audio, calib_sr = generate_calibration_audio()
     t_warm = np.linspace(0, 0.8, int(0.8 * calib_sr), endpoint=False, dtype=np.float32)
     warmup_audio = (0.05 * np.sin(2.0 * np.pi * 220.0 * t_warm)).astype(np.float32)
@@ -640,7 +637,7 @@ def select_optimal_profile(
     best_entry: Optional[BenchmarkEntry] = None
 
     for cand in runnable:
-        print(f"  -> Menguji {cand.label} ...", flush=True)
+        print(f"  -> Menguji {cand.label} ...", flush=True, file=log_stream)
         backend_inst = None
         try:
             t_load0 = time.perf_counter()
@@ -652,7 +649,6 @@ def select_optimal_profile(
                 auto_download=True,
                 quiet=True,
             )
-            # Warmup run agar kompilasi JIT / CUDA kernel selesai sebelum timed run
             backend_inst.transcribe_array(
                 warmup_audio, sample_rate=calib_sr, do_trim=False, beam_size=1, is_partial=True
             )
@@ -672,7 +668,8 @@ def select_optimal_profile(
             )
             benchmarks.append(entry)
             print(
-                f"     [OK] load+warmup: {load_s:.2f}s | infer: {infer_s:.2f}s | RTF: {rtf:.2f}x"
+                f"     [OK] load+warmup: {load_s:.2f}s | infer: {infer_s:.2f}s | RTF: {rtf:.2f}x",
+                file=log_stream,
             )
             if best_entry is None or entry.rtf < best_entry.rtf:
                 best_entry = entry
@@ -690,7 +687,7 @@ def select_optimal_profile(
                     error=err_msg,
                 )
             )
-            print(f"     [FAIL] {err_msg}")
+            print(f"     [FAIL] {err_msg}", file=log_stream)
         finally:
             if backend_inst is not None:
                 try:
@@ -701,15 +698,14 @@ def select_optimal_profile(
             gc.collect()
 
     if best_cand is None or best_entry is None:
-        print("[WARN] Semua benchmark gagal; fallback ke kandidat heuristik #1.")
-        selected = SelectedProfile(
+        print("[WARN] Semua benchmark gagal; fallback ke kandidat heuristik #1.", file=log_stream)
+        return hw, SelectedProfile(
             fingerprint=hw.fingerprint,
             candidate=top_cand,
             tuning=derive_streaming_tuning(None),
             benchmarks=benchmarks,
             source="heuristic",
         )
-        return hw, selected
 
     tuning = derive_streaming_tuning(best_entry.rtf)
     selected = SelectedProfile(
@@ -722,7 +718,8 @@ def select_optimal_profile(
     save_cached_profile(selected, profile_path)
     print(
         f"[OPT] Pemenang: {best_cand.label} (RTF: {best_entry.rtf:.2f}x) "
-        f"| Disimpan ke {profile_path.name}\n"
+        f"| Disimpan ke {profile_path}\n",
+        file=log_stream,
     )
     return hw, selected
 

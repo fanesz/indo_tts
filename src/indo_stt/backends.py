@@ -1,5 +1,5 @@
 """
-Multi-backend abstraction layer untuk Indonesian STT:
+Multi-backend abstraction layer untuk `indo-stt`:
 - FasterWhisperBackend (CTranslate2: NVIDIA CUDA float16/int8_float16 & CPU int8)
 - OpenVINOBackend (OpenVINO GenAI: Intel Iris Xe / Arc GPU & Intel CPU)
 """
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -16,20 +17,21 @@ from typing import Optional
 import librosa
 import numpy as np
 
-from hardware_optimizer import BackendCandidate, register_nvidia_dll_dirs
+from indo_stt.hardware_optimizer import BackendCandidate, register_nvidia_dll_dirs
+from indo_stt.paths import (
+    DEFAULT_FW_MODEL_DIR,
+    DEFAULT_OV_CACHE_DIR,
+    DEFAULT_OV_MODEL_DIR,
+)
 
-# Pastikan CUDA DLL directory terdaftar sebelum ctranslate2/faster_whisper dimuat.
 register_nvidia_dll_dirs()
 
 SAMPLE_RATE = 16000
 SILENCE_RMS_THRESHOLD = 0.003
 
-DEFAULT_OV_MODEL_DIR = Path(__file__).parent / "models" / "whisper-large-v3-turbo-int8-ov"
-DEFAULT_FW_MODEL_DIR = Path(__file__).parent / "models" / "faster-whisper-large-v3-turbo"
 DEFAULT_FW_MODEL_ID = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
-DEFAULT_OV_CACHE_DIR = Path(__file__).parent / ".ov_cache"
+DEFAULT_OV_MODEL_ID = "OpenVINO/whisper-large-v3-turbo-int8-ov"
 
-# Prompt default agar Whisper tidak memaksa mengubah bahasa gaul ke EYD kaku
 DEFAULT_SLANG_PROMPT = (
     "Ini transkrip obrolan santai bahasa Indonesia sehari-hari. "
     "Pakai gaya bahasa gaul dan kasual kayak gue, lu, gak, banget, udah, gimana, "
@@ -91,7 +93,7 @@ def _prepare_audio(
 
 
 def is_model_downloaded(backend: str, model_dir: Optional[Path] = None) -> bool:
-    """Cek apakah file model untuk backend tertentu sudah tersedia secara lokal."""
+    """Cek apakah file model untuk backend tertentu sudah tersedia di global cache."""
     b = backend.lower()
     if b == "faster-whisper":
         target = Path(model_dir) if model_dir else DEFAULT_FW_MODEL_DIR
@@ -139,7 +141,6 @@ class BaseSTTBackend(ABC):
         self.transcribe_array(sig, sample_rate=SAMPLE_RATE, do_trim=False, beam_size=1, is_partial=True)
 
     def close(self) -> None:
-        """Bebaskan resource model bila diperlukan."""
         return None
 
 
@@ -163,16 +164,18 @@ class FasterWhisperBackend(BaseSTTBackend):
             if not auto_download:
                 raise FileNotFoundError(
                     f"Model faster-whisper tidak ditemukan di '{self.model_dir}'.\n"
-                    "Jalankan dulu: python download_model.py --backend faster-whisper"
+                    "Jalankan dulu: indo-stt download --backend faster-whisper"
                 )
-            from download_model import download_fw_model
+            from indo_stt.downloader import download_fw_model
 
             download_fw_model(local_dir=self.model_dir)
 
+        log_stream = sys.stderr if quiet else sys.stdout
         if not quiet:
             print(
                 f"[INFO] Memuat model faster-whisper dari '{self.model_dir}' "
-                f"pada {candidate.device.upper()} ({candidate.compute_type})..."
+                f"pada {candidate.device.upper()} ({candidate.compute_type})...",
+                file=log_stream,
             )
 
         t0 = time.perf_counter()
@@ -187,7 +190,10 @@ class FasterWhisperBackend(BaseSTTBackend):
         self.model = WhisperModel(str(self.model_dir), **kwargs)
         load_time = time.perf_counter() - t0
         if not quiet:
-            print(f"[OK] Model faster-whisper siap digunakan ({load_time:.2f} detik).")
+            print(
+                f"[OK] Model faster-whisper siap digunakan ({load_time:.2f} detik).",
+                file=log_stream,
+            )
 
     def transcribe_array(
         self,
@@ -251,21 +257,24 @@ class OpenVINOBackend(BaseSTTBackend):
             if not auto_download:
                 raise FileNotFoundError(
                     f"Model OpenVINO tidak ditemukan di '{self.model_dir}'.\n"
-                    "Jalankan dulu: python download_model.py --backend openvino"
+                    "Jalankan dulu: indo-stt download --backend openvino"
                 )
-            from download_model import download_model
+            from indo_stt.downloader import download_ov_model
 
-            download_model(local_dir=self.model_dir)
+            download_ov_model(local_dir=self.model_dir)
 
+        log_stream = sys.stderr if quiet else sys.stdout
         if not quiet:
             print(
                 f"[INFO] Memuat model OpenVINO dari '{self.model_dir}' "
-                f"pada device: {candidate.device}..."
+                f"pada device: {candidate.device}...",
+                file=log_stream,
             )
             if candidate.device == "GPU":
                 print(
                     "[INFO] Kompilasi pertama di Intel GPU biasanya butuh beberapa detik, "
-                    "setelah itu akan memakai cache."
+                    "setelah itu akan memakai cache.",
+                    file=log_stream,
                 )
 
         t0 = time.perf_counter()
@@ -278,7 +287,10 @@ class OpenVINOBackend(BaseSTTBackend):
         )
         load_time = time.perf_counter() - t0
         if not quiet:
-            print(f"[OK] Model OpenVINO siap digunakan ({load_time:.2f} detik).")
+            print(
+                f"[OK] Model OpenVINO siap digunakan ({load_time:.2f} detik).",
+                file=log_stream,
+            )
 
         self.config = self.pipe.get_generation_config()
         self.config.language = "<|id|>"

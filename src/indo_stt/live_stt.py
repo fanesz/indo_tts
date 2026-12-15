@@ -1,18 +1,15 @@
 """
-Real-Time Streaming STT Engine (`--live`) untuk Indonesian STT.
+Real-Time Streaming STT Engine (`live`) untuk `indo-stt`.
 
-Arsitektur:
-- Audio Producer (`sounddevice.InputStream`, 32ms / 512 samples @ 16kHz)
-- Silero VAD v6 ONNX stateful streaming detector + 300ms pre-roll ring buffer
-- Inference Worker Thread:
-  1. Memproses segmen final dari `final_queue` (prioritas tertinggi)
-  2. Menjalankan partial transcription berkala saat user masih berbicara dengan
-     adaptive throttling + LocalAgreement-2 word stabilization + rolling context
-- Flicker-free in-place terminal rendering (confirmed text + tentative gray tail)
+Mendukung:
+- Terminal interaktif (flicker-free ANSI rendering)
+- Output JSON Lines (`--json`) untuk integrasi Tauri / Rust / Electron / Node
+- Callback event untuk WebSocket server (`indo-stt serve`)
 """
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import re
@@ -22,14 +19,14 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 import colorama
 import numpy as np
 import sounddevice as sd
 
-from backends import SAMPLE_RATE, SILENCE_RMS_THRESHOLD, BaseSTTBackend
-from hardware_optimizer import StreamingTuning
+from indo_stt.backends import SAMPLE_RATE, SILENCE_RMS_THRESHOLD, BaseSTTBackend
+from indo_stt.hardware_optimizer import StreamingTuning
 
 CHUNK_SAMPLES = 512  # 32ms pada 16kHz
 CHUNK_MS = 32
@@ -73,7 +70,6 @@ class StreamingSileroVAD:
         self.context = np.zeros((1, self.context_size), dtype=np.float32)
 
     def prob(self, chunk_512: np.ndarray) -> float:
-        """Hitung probabilitas ucapan (0.0..1.0) untuk 1 frame 512 samples."""
         arr = np.asarray(chunk_512, dtype=np.float32).reshape(-1)
         if arr.size < CHUNK_SAMPLES:
             arr = np.pad(arr, (0, CHUNK_SAMPLES - arr.size))
@@ -96,11 +92,7 @@ class StreamingSileroVAD:
 
 
 class LocalAgreementStabilizer:
-    """
-    Menstabilkan output kata-per-kata antar partial inference berurutan.
-    Kata yang cocok di posisi yang sama pada 2 partial beruntun dikunci sebagai
-    `confirmed` sehingga teks di layar tidak berkedip/berubah-ubah.
-    """
+    """Menstabilkan output kata-per-kata antar partial inference berurutan."""
 
     def __init__(self) -> None:
         self.confirmed_words: list[str] = []
@@ -140,6 +132,16 @@ class LiveTerminalRenderer:
         self.is_tty = sys.stdout.isatty()
         self._last_plain_line = ""
 
+    def render_ready(
+        self, backend_label: str, vad_mode: str, threshold: float, silence_ms: int, partial_interval: float
+    ) -> None:
+        print("\n=== MODE LIVE STREAMING AKTIF ===")
+        print(f"Backend: {backend_label} | VAD: {vad_mode} (threshold={threshold}, jeda={silence_ms}ms)")
+        print(f"Partial interval dasar: {partial_interval:.2f}s (adaptif) | Tekan Ctrl+C untuk berhenti.\n")
+
+    def render_speech_start(self) -> None:
+        return None
+
     def render_partial(self, confirmed: str, tentative: str, infer_s: float = 0.0) -> None:
         parts = [p for p in (confirmed.strip(), tentative.strip()) if p]
         if not parts:
@@ -151,7 +153,6 @@ class LiveTerminalRenderer:
 
         full_text = " ".join(parts)
         if len(full_text) > max_body:
-            # Tampilkan bagian ekor yang pas dengan lebar terminal agar tidak wrap baris
             visible = "..." + full_text[-(max_body - 3) :]
             conf_len = len(confirmed.strip())
             cut_idx = len(full_text) - (max_body - 3)
@@ -159,7 +160,11 @@ class LiveTerminalRenderer:
                 vis_conf = ""
                 vis_tent = visible
             else:
-                vis_conf = "..." + confirmed.strip()[-(conf_len - cut_idx - 3) :] if conf_len - cut_idx > 3 else ""
+                vis_conf = (
+                    "..." + confirmed.strip()[-(conf_len - cut_idx - 3) :]
+                    if conf_len - cut_idx > 3
+                    else ""
+                )
                 vis_tent = tentative.strip()
         else:
             vis_conf = confirmed.strip()
@@ -172,7 +177,6 @@ class LiveTerminalRenderer:
                 print(line, flush=True)
             return
 
-        body = ""
         if vis_conf and vis_tent:
             body = f"{vis_conf} \x1b[90m{vis_tent}\x1b[0m"
         elif vis_conf:
@@ -194,10 +198,122 @@ class LiveTerminalRenderer:
         )
         self._last_plain_line = ""
 
+    def render_stopped(self) -> None:
+        self.clear_live()
+        print("[INFO] Live streaming selesai.")
+
     def clear_live(self) -> None:
         if self.is_tty:
             sys.stdout.write("\r\x1b[2K")
             sys.stdout.flush()
+
+
+class JsonLinesRenderer:
+    """Renderer JSON Lines ke stdout untuk child-process / Tauri sidecar."""
+
+    def _emit(self, payload: dict) -> None:
+        print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+    def render_ready(
+        self, backend_label: str, vad_mode: str, threshold: float, silence_ms: int, partial_interval: float
+    ) -> None:
+        self._emit(
+            {
+                "type": "ready",
+                "backend": backend_label,
+                "vad": vad_mode,
+                "threshold": threshold,
+                "silence_ms": silence_ms,
+                "partial_interval": round(partial_interval, 3),
+            }
+        )
+
+    def render_speech_start(self) -> None:
+        self._emit({"type": "speech_start"})
+
+    def render_partial(self, confirmed: str, tentative: str, infer_s: float = 0.0) -> None:
+        text = " ".join(p for p in (confirmed.strip(), tentative.strip()) if p)
+        if not text:
+            return
+        self._emit(
+            {
+                "type": "partial",
+                "confirmed": confirmed.strip(),
+                "tentative": tentative.strip(),
+                "text": text,
+                "infer_s": round(infer_s, 3),
+            }
+        )
+
+    def render_final(self, text: str, duration: float, infer_s: float) -> None:
+        self._emit(
+            {
+                "type": "final",
+                "text": text,
+                "duration": round(duration, 3),
+                "infer_s": round(infer_s, 3),
+            }
+        )
+
+    def render_stopped(self) -> None:
+        self._emit({"type": "stopped"})
+
+    def clear_live(self) -> None:
+        return None
+
+
+class CallbackRenderer:
+    """Renderer yang mengirim dict event ke callback (untuk WebSocket server)."""
+
+    def __init__(self, on_event: Callable[[dict], None]) -> None:
+        self.on_event = on_event
+
+    def render_ready(
+        self, backend_label: str, vad_mode: str, threshold: float, silence_ms: int, partial_interval: float
+    ) -> None:
+        self.on_event(
+            {
+                "type": "ready",
+                "backend": backend_label,
+                "vad": vad_mode,
+                "threshold": threshold,
+                "silence_ms": silence_ms,
+                "partial_interval": round(partial_interval, 3),
+            }
+        )
+
+    def render_speech_start(self) -> None:
+        self.on_event({"type": "speech_start"})
+
+    def render_partial(self, confirmed: str, tentative: str, infer_s: float = 0.0) -> None:
+        text = " ".join(p for p in (confirmed.strip(), tentative.strip()) if p)
+        if not text:
+            return
+        self.on_event(
+            {
+                "type": "partial",
+                "confirmed": confirmed.strip(),
+                "tentative": tentative.strip(),
+                "text": text,
+                "infer_s": round(infer_s, 3),
+            }
+        )
+
+    def render_final(self, text: str, duration: float, infer_s: float) -> None:
+        self.on_event(
+            {
+                "type": "final",
+                "text": text,
+                "duration": round(duration, 3),
+                "infer_s": round(infer_s, 3),
+            }
+        )
+
+    def render_stopped(self) -> None:
+        self.on_event({"type": "stopped"})
+
+    def clear_live(self) -> None:
+        return None
 
 
 @dataclass
@@ -223,6 +339,8 @@ class LiveSTTProcessor:
         max_utterance_s: float = 20.0,
         mic_device: Optional[int | str] = None,
         partial_interval_override: float = 0.0,
+        json_output: bool = False,
+        on_event: Optional[Callable[[dict], None]] = None,
     ) -> None:
         self.backend = backend
         self.tuning = tuning
@@ -240,7 +358,12 @@ class LiveSTTProcessor:
 
         self.vad = StreamingSileroVAD(threshold=vad_threshold)
         self.stabilizer = LocalAgreementStabilizer()
-        self.renderer = LiveTerminalRenderer()
+        if on_event is not None:
+            self.renderer = CallbackRenderer(on_event)
+        elif json_output:
+            self.renderer = JsonLinesRenderer()
+        else:
+            self.renderer = LiveTerminalRenderer()
         self._recent_words: deque[str] = deque(maxlen=18)
 
     def _build_rolling_prompt(self) -> Optional[str]:
@@ -255,7 +378,7 @@ class LiveSTTProcessor:
         for word in text.strip().split():
             self._recent_words.append(word)
 
-    def run_mic_live(self) -> None:
+    def run_mic_live(self, external_stop: Optional[threading.Event] = None) -> None:
         """Jalankan mode live microphone streaming (real-time kata-per-kata)."""
         audio_queue: queue.Queue[np.ndarray] = queue.Queue()
         final_queue: queue.Queue[tuple[int, np.ndarray]] = queue.Queue()
@@ -263,7 +386,7 @@ class LiveSTTProcessor:
         state_lock = threading.Lock()
 
         shared = {
-            "active_chunks": [],  # type: list[np.ndarray]
+            "active_chunks": [],
             "active_samples": 0,
             "utterance_id": 0,
             "speaking": False,
@@ -271,7 +394,7 @@ class LiveSTTProcessor:
 
         def audio_callback(indata, frames, time_info, status):
             if status:
-                print(f"\n[WARN] Audio status: {status}", file=sys.stderr)
+                print(f"[WARN] Audio status: {status}", file=sys.stderr)
             audio_queue.put(indata[:, 0].copy())
 
         def inference_worker() -> None:
@@ -281,7 +404,6 @@ class LiveSTTProcessor:
             last_utt_seen = -1
 
             while not stop_event.is_set() or not final_queue.empty():
-                # 1. Prioritaskan segmen final yang sudah selesai diucapkan
                 try:
                     utt_id, final_audio = final_queue.get_nowait()
                     prompt = self._build_rolling_prompt()
@@ -304,7 +426,6 @@ class LiveSTTProcessor:
                 except queue.Empty:
                     pass
 
-                # 2. Jalankan partial transcription saat user sedang berbicara
                 now = time.perf_counter()
                 snapshot: Optional[np.ndarray] = None
                 snap_utt_id = -1
@@ -359,14 +480,12 @@ class LiveSTTProcessor:
         pre_roll: deque[np.ndarray] = deque(maxlen=pre_roll_frames)
 
         vad_mode = "Silero VAD ONNX" if self.vad.using_onnx else "Energy VAD fallback"
-        print("\n=== MODE LIVE STREAMING AKTIF ===")
-        print(
-            f"Backend: {self.backend.candidate.label} | VAD: {vad_mode} "
-            f"(threshold={self.vad_threshold}, jeda={self.silence_ms}ms)"
-        )
-        print(
-            f"Partial interval dasar: {self.base_partial_interval:.2f}s "
-            f"(adaptif) | Tekan Ctrl+C untuk berhenti.\n"
+        self.renderer.render_ready(
+            backend_label=self.backend.candidate.label,
+            vad_mode=vad_mode,
+            threshold=self.vad_threshold,
+            silence_ms=self.silence_ms,
+            partial_interval=self.base_partial_interval,
         )
 
         speech_streak = 0
@@ -383,8 +502,11 @@ class LiveSTTProcessor:
                 device=self.mic_device,
                 callback=audio_callback,
             ):
-                while True:
-                    chunk = audio_queue.get()
+                while external_stop is None or not external_stop.is_set():
+                    try:
+                        chunk = audio_queue.get(timeout=0.2)
+                    except queue.Empty:
+                        continue
                     if pending_buf.size > 0:
                         pending_buf = np.concatenate([pending_buf, chunk])
                     else:
@@ -399,10 +521,7 @@ class LiveSTTProcessor:
 
                         if not speaking:
                             pre_roll.append(frame)
-                            if is_speech:
-                                speech_streak += 1
-                            else:
-                                speech_streak = 0
+                            speech_streak = speech_streak + 1 if is_speech else 0
 
                             if speech_streak >= 2:
                                 speaking = True
@@ -416,16 +535,14 @@ class LiveSTTProcessor:
                                         len(c) for c in initial_frames
                                     )
                                     shared["speaking"] = True
+                                self.renderer.render_speech_start()
                         else:
                             with state_lock:
                                 shared["active_chunks"].append(frame)
                                 shared["active_samples"] += len(frame)
                                 cur_samples = shared["active_samples"]
 
-                            if is_speech:
-                                silence_streak = 0
-                            else:
-                                silence_streak += 1
+                            silence_streak = 0 if is_speech else silence_streak + 1
 
                             if silence_streak >= silence_frames_limit or cur_samples >= max_samples:
                                 with state_lock:
@@ -443,7 +560,8 @@ class LiveSTTProcessor:
                                 final_queue.put((utt_id, utt_audio))
 
         except KeyboardInterrupt:
-            print("\n[INFO] Menghentikan live stream & memproses sisa ucapan...")
+            pass
+        finally:
             with state_lock:
                 if shared["speaking"] and shared["active_samples"] >= int(0.4 * SAMPLE_RATE):
                     utt_audio = np.concatenate(shared["active_chunks"]).astype(np.float32)
@@ -452,11 +570,9 @@ class LiveSTTProcessor:
                     shared["active_samples"] = 0
                     shared["speaking"] = False
                     final_queue.put((utt_id, utt_audio))
-        finally:
             stop_event.set()
             worker.join(timeout=15.0)
-            self.renderer.clear_live()
-            print("[INFO] Live streaming selesai.")
+            self.renderer.render_stopped()
 
     def simulate_stream(
         self,
@@ -464,11 +580,7 @@ class LiveSTTProcessor:
         sample_rate: int = SAMPLE_RATE,
         emit_to_terminal: bool = True,
     ) -> list[SimulatedUtterance]:
-        """
-        Simulasikan aliran 32ms chunk secara deterministik melalui Silero VAD,
-        partial transcription + LocalAgreement, dan finalisasi kalimat.
-        Berguna untuk verifikasi otomatis pipeline streaming tanpa mikrofon.
-        """
+        """Simulasikan aliran 32ms chunk secara deterministik tanpa mikrofon."""
         if audio.ndim > 1:
             audio = np.mean(audio, axis=1)
         audio = np.asarray(audio, dtype=np.float32)
@@ -547,6 +659,8 @@ class LiveSTTProcessor:
                     active_chunks = list(pre_roll)
                     active_samples = sum(len(c) for c in active_chunks)
                     pre_roll.clear()
+                    if emit_to_terminal:
+                        self.renderer.render_speech_start()
             else:
                 active_chunks.append(frame)
                 active_samples += len(frame)
